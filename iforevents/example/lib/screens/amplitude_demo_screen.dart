@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:iforevents/iforevents.dart';
 import 'package:iforevents_amplitude/iforevents_amplitude.dart';
 

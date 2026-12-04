@@ -125,7 +125,7 @@ Specific demos of the IForevents API.
 ### Screen Template
 
 ```dart
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:iforevents/iforevents.dart';
 
 class MyNewScreen extends StatefulWidget {

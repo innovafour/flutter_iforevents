@@ -1,6 +1,6 @@
 import 'package:example/screens/iforevents_1.dart';
 import 'package:example/screens/iforevents_2.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:iforevents/iforevents.dart';
 import 'package:iforevents/models/iforevents_api_config.dart';
 import 'package:iforevents/utils/navigator_observer.dart';
