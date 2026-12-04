@@ -618,8 +618,9 @@ class IforeventsErrors {
       final seconds = details is Map
           ? details['retry_after_seconds']
           : data['retry_after_seconds'];
-      if (seconds is num && seconds > 0)
+      if (seconds is num && seconds > 0) {
         return Duration(seconds: seconds.toInt());
+      }
     }
     return const Duration(minutes: 1);
   }
