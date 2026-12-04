@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Core: error tracking. `IforeventsErrors.init(ErrorTrackingConfig(...))`
+  sends Dart errors and native Android and iOS crashes to the Errors page,
+  with breadcrumbs, readable stack traces from uploaded symbols, and
+  crash-free rates per release. The core package is now a Flutter plugin.
+
 - Core: heatmaps. `IforeventsHeatmap` (wrap the app in `MaterialApp.builder`)
   records taps with the widget tapped (a short path of widget types, its
   key and text), rage taps (three or more within 0.8 s on one spot), dead

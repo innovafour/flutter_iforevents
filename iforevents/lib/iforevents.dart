@@ -12,6 +12,7 @@ import 'package:iforevents/models/pending_event.dart';
 import 'package:iforevents/services/event_storage_service.dart';
 import 'package:iforevents/services/background_processor.dart';
 import 'package:iforevents/config/retry_config.dart';
+import 'package:iforevents/crash/error_tracking.dart';
 import 'package:iforevents/utils/attribution.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:uuid/uuid.dart';
@@ -24,6 +25,10 @@ export 'package:iforevents/integration/_integration.dart';
 export 'package:iforevents/integration/iforevents.dart';
 export 'package:iforevents/models/errors.dart';
 export 'package:iforevents/heatmap/iforevents_heatmap.dart';
+export 'package:iforevents/crash/error_tracking.dart';
+export 'package:iforevents/crash/dio_breadcrumbs.dart';
+export 'package:iforevents/crash/stack_trace_parser.dart'
+    show parseStackTrace, ParsedStackTrace;
 export 'package:iforevents/utils/attribution.dart'
     show attributionFromUri, attributionFromQuery, utmKeys, clickIdKeys;
 
@@ -74,6 +79,9 @@ class Iforevents {
 
   Future<void> identify({required IdentifyEvent event}) async {
     if (event.customID.isEmpty) return;
+    IforeventsErrors.instance?.addBreadcrumb(
+      Breadcrumb(type: 'user', category: 'identify', message: event.customID),
+    );
     if (!_isInitialized) {
       log('Iforevents is not initialized. Call init() first.');
       return;
@@ -123,6 +131,16 @@ class Iforevents {
         log('Iforevents is not initialized. Call init() first.');
         return;
       }
+
+      IforeventsErrors.instance?.addBreadcrumb(
+        Breadcrumb(
+          category: 'track',
+          message: event.eventName,
+          data: event.properties.isEmpty
+              ? null
+              : {'properties': event.properties.keys.take(20).join(', ')},
+        ),
+      );
 
       // The identify traits and device data went once, with identify; every
       // backend keeps them on the profile, so events carry only their own.
@@ -201,6 +219,18 @@ class Iforevents {
         return;
       }
 
+      final to = event.toRoute?.name;
+      final from = event.previousRoute?.name;
+      if (to != null && to.isNotEmpty) {
+        IforeventsErrors.instance?.addBreadcrumb(
+          Breadcrumb(
+            type: 'navigation',
+            category: 'navigation',
+            message: from != null && from.isNotEmpty ? '$from → $to' : to,
+            data: {'action': event.navigationType},
+          ),
+        );
+      }
       final attributed = event.copyWith(
         properties: _attribution.apply(event.properties),
       );

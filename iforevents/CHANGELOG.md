@@ -2,6 +2,19 @@
 
 ### Added
 
+* **Error tracking (`IforeventsErrors`).** Dart errors from
+  `FlutterError.onError`, `PlatformDispatcher.onError`, the root isolate and
+  `IforeventsErrors.runGuarded`; native crashes on Android (uncaught JVM
+  exceptions) and iOS (signals and uncaught `NSException`s), written to disk
+  and sent on the next launch; `captureException` and `captureMessage`;
+  breadcrumbs from screens, tracked events, identify and
+  `IforeventsDioBreadcrumbs`; a session per launch for crash-free rates;
+  sampling, `ignoreErrors`, `beforeSend`, a per-minute budget, back-off on
+  429 and an offline queue. Release traces without symbols are sent with
+  the snapshot's build id, so the api symbolicates them with the uploaded
+  `--split-debug-info` files. The package is now a plugin with Android and
+  iOS code: rebuild the app after upgrading.
+
 * **Schema 2 fields on every request:** `message_id` per event and per
   identify, `anonymous_id` (the device's `anon_` id, kept after identify,
   renewed on reset), `sent_at`, and a `context` object with the library,
