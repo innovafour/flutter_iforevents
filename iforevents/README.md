@@ -14,6 +14,7 @@ A comprehensive Flutter package for event tracking and analytics integration. IF
 - 🎯 **Event Tracking**: Simple event tracking with custom properties
 - 👤 **User Identification**: User identification with custom data
 - 🔄 **Route Tracking**: Automatic screen/route tracking
+- 🐞 **Error Tracking**: Dart errors and native Android and iOS crashes, grouped into issues with readable stack traces, breadcrumbs and crash-free rates
 - 🏗️ **Modular Architecture**: Add only the integrations you need
 - 🔧 **Extensible**: Create custom integrations easily
 ## Supported Integrations
@@ -234,6 +235,63 @@ Screens are named by the route's name; apps without named routes set
 is described by its type, its `ValueKey<String>` and its text, so give
 important buttons a key (`ValueKey('buy')`). Typed text and field values
 are never recorded. Builds with `--obfuscate` lose the widget type names.
+
+### Error tracking
+
+Errors and crashes go to the **Errors** page of the dashboard, grouped
+into issues, with the screens, events and requests that came before them
+(breadcrumbs) and crash-free rates per release. Start it after
+`Iforevents.init`, so it uses the same user id, and before `runApp`:
+
+```dart
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await iforevents.init(integrations: [IForeventsAPIIntegration(config: apiConfig)]);
+  await IforeventsErrors.init(const ErrorTrackingConfig(
+    projectKey: 'pk_...',
+    // release: 'com.shop.app@2.1.0+45', // default: package@version+build
+    environment: 'production',
+  ));
+  runApp(const MyApp());
+}
+```
+
+What it catches:
+
+- Flutter errors (`FlutterError.onError`: build, layout, paint), uncaught
+  errors of the root isolate (`PlatformDispatcher.onError` and an isolate
+  error listener), and errors of `IforeventsErrors.runGuarded(() => ...)`.
+  The previous handlers still run.
+- Native crashes: uncaught JVM exceptions on Android (Kotlin, Java,
+  plugins) and signals and uncaught `NSException`s on iOS. They are written
+  to disk when the app dies and sent on the next launch.
+- Errors you catch: `IforeventsErrors.instance?.captureException(error,
+  stackTrace: stack)` and `captureMessage('...', level: ErrorLevel.warning)`.
+
+Screens and tracked events become breadcrumbs on their own; add
+`IforeventsDioBreadcrumbs()` to a Dio client for its requests. Errors that
+cannot be sent (offline) are kept and sent on the next launch. The SDK
+drops repeated errors and sends at most 30 a minute
+(`maxEventsPerMinute`); `beforeSend` changes or drops an event and
+`ignoreErrors` drops errors by text.
+
+Release builds made with `--split-debug-info` (and `--obfuscate`) have
+stack traces without names. Upload the symbols of each build from CI, and
+the dashboard shows file, line and function:
+
+```bash
+flutter build appbundle --obfuscate --split-debug-info=build/symbols \
+  --extra-gen-snapshot-options=--save-obfuscation-map=build/obfuscation.json
+npx @iforevents/cli debug-files upload build/symbols build/obfuscation.json \
+  build/app/outputs/mapping/release/mapping.txt --release com.shop.app@2.1.0+45
+# iOS: also the dSYMs of the archive
+npx @iforevents/cli debug-files upload build/ios/archive/Runner.xcarchive/dSYMs
+```
+
+Native crash reporting needs a full rebuild of the app after adding this
+version (it adds Android and iOS code). If the app also uses another crash
+reporter, both receive native crashes: each one passes them on to the
+previous handler.
 
 ### Reset User Data
 
