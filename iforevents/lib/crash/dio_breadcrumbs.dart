@@ -5,11 +5,36 @@ import 'package:iforevents/crash/error_tracking.dart';
 /// url without its query, status and time), so an error shows the calls
 /// that came before it.
 ///
+/// Paths often carry ids or document numbers (`/users/1032456789`), so
+/// they go through [sanitizePath] first: by default every segment that is
+/// a number, a UUID or a long hex id becomes `:id`.
+///
 /// ```dart
 /// dio.interceptors.add(IforeventsDioBreadcrumbs());
+/// // Your own rule, or `(path) => path` to keep paths as they are:
+/// dio.interceptors.add(IforeventsDioBreadcrumbs(
+///   sanitizePath: (path) => path.replaceAll(RegExp(r'/docs/[^/]+'), '/docs/:doc'),
+/// ));
 /// ```
 class IforeventsDioBreadcrumbs extends Interceptor {
+  IforeventsDioBreadcrumbs({String Function(String path)? sanitizePath})
+    : sanitizePath = sanitizePath ?? defaultSanitizePath;
+
+  /// Rewrites the path of every request before it is recorded.
+  final String Function(String path) sanitizePath;
+
   static const _startKey = 'iforevents_breadcrumb_start';
+
+  static final RegExp _idSegment = RegExp(
+    r'^(?:\d+|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{24,})$',
+  );
+
+  /// Replaces every path segment that is a number, a UUID or a hex id of
+  /// 24 characters or more with `:id`.
+  static String defaultSanitizePath(String path) => path
+      .split('/')
+      .map((segment) => _idSegment.hasMatch(segment) ? ':id' : segment)
+      .join('/');
 
   @override
   void onRequest(RequestOptions options, RequestInterceptorHandler handler) {
@@ -36,9 +61,13 @@ class IforeventsDioBreadcrumbs extends Interceptor {
     final tracker = IforeventsErrors.instance;
     if (tracker == null) return;
     final uri = options.uri;
-    final url = uri.hasScheme
-        ? '${uri.scheme}://${uri.authority}${uri.path}'
-        : uri.path;
+    String path;
+    try {
+      path = sanitizePath(uri.path);
+    } catch (_) {
+      path = defaultSanitizePath(uri.path);
+    }
+    final url = uri.hasScheme ? '${uri.scheme}://${uri.authority}$path' : path;
     final started = options.extra[_startKey];
     final ms = started is int
         ? DateTime.now().millisecondsSinceEpoch - started

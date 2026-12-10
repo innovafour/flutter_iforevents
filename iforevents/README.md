@@ -224,7 +224,7 @@ MaterialApp(
   navigatorObservers: [IforeventsRouteObserver(iforevents: iforevents)],
   builder: (context, child) => IforeventsHeatmap(
     sampleRate: 1.0,   // share of screen views recorded
-    maskText: false,   // true: never send the tapped widget's text
+    maskText: true,    // default; false also sends the tapped widget's text
     child: child!,
   ),
 );
@@ -232,9 +232,10 @@ MaterialApp(
 
 Screens are named by the route's name; apps without named routes set
 `IforeventsHeatmap.currentScreen = 'Checkout'` themselves. The tapped widget
-is described by its type, its `ValueKey<String>` and its text, so give
-important buttons a key (`ValueKey('buy')`). Typed text and field values
-are never recorded. Builds with `--obfuscate` lose the widget type names.
+is described by its type and its `ValueKey<String>`, so give important
+buttons a key (`ValueKey('buy')`). Its text (up to 80 characters) is sent
+only with `maskText: false`, because it can show names or document
+numbers. Typed text and field values are never recorded. Builds with `--obfuscate` lose the widget type names.
 
 ### Error tracking
 
@@ -269,11 +270,40 @@ What it catches:
   stackTrace: stack)` and `captureMessage('...', level: ErrorLevel.warning)`.
 
 Screens and tracked events become breadcrumbs on their own; add
-`IforeventsDioBreadcrumbs()` to a Dio client for its requests. Errors that
+`IforeventsDioBreadcrumbs()` to a Dio client for its requests. Their URLs
+go without the query, and every path segment that is a number, a UUID or
+a long hex id becomes `:id` (`/users/:id/docs/:id`); pass
+`sanitizePath: (path) => ...` for your own rule. Errors that
 cannot be sent (offline) are kept and sent on the next launch. The SDK
 drops repeated errors and sends at most 30 a minute
 (`maxEventsPerMinute`); `beforeSend` changes or drops an event and
-`ignoreErrors` drops errors by text.
+`ignoreErrors` drops errors by text. The SDK's own delivery failures
+(`IForeventsAPIException`, a lost connection to the api) are never reported
+as issues of the app (`ignoreSdkErrors`).
+
+**Consent and privacy.** With `enabled: false` the handlers are installed
+but nothing is sent (no session, no queued errors, no native crashes from
+earlier launches) until the user agrees:
+
+```dart
+await IforeventsErrors.init(const ErrorTrackingConfig(
+  projectKey: 'pk_...',
+  enabled: false, // e.g. Ley 1581 / GDPR: nothing leaves before consent
+));
+// Later, once the user accepts:
+IforeventsErrors.instance?.setEnabled(true); // session + pending errors go now
+```
+
+`setEnabled(false)` stops capturing and sending again; what is pending stays
+on the device. `scrubber` rewrites every text of an event (message,
+exception values, breadcrumbs, extra) before `beforeSend`:
+
+```dart
+ErrorTrackingConfig(
+  projectKey: 'pk_...',
+  scrubber: (text) => text.replaceAll(RegExp(r'\b\d{6,10}\b'), '[doc]'),
+);
+```
 
 Release builds made with `--split-debug-info` (and `--obfuscate`) have
 stack traces without names. Upload the symbols of each build from CI, and

@@ -25,15 +25,16 @@ import 'package:iforevents/integration/iforevents.dart';
 ///
 /// Positions are relative to the screen's content: x in hundredths of a
 /// percent of the width, y in logical pixels from the top of the scrolled
-/// content. Never recorded: what is typed or the value of any field. Text
-/// of the tapped widget is sent unless [maskText] is true.
+/// content. Never recorded: what is typed or the value of any field. The
+/// text of the tapped widget is not sent either unless [maskText] is set
+/// to false.
 class IforeventsHeatmap extends StatefulWidget {
   const IforeventsHeatmap({
     super.key,
     required this.child,
     this.enabled = true,
     this.sampleRate = 1.0,
-    this.maskText = false,
+    this.maskText = true,
     this.flushInterval = const Duration(seconds: 15),
     this.send,
   });
@@ -49,7 +50,9 @@ class IforeventsHeatmap extends StatefulWidget {
   /// Share of screen views recorded, 0 to 1.
   final double sampleRate;
 
-  /// Never send the text of the tapped widget.
+  /// Never send the text of the tapped widget (default). With false, up to
+  /// 80 characters of it are sent, which can include names or document
+  /// numbers shown on screen.
   final bool maskText;
 
   /// How often what was recorded is sent while the screen is open.
@@ -280,7 +283,7 @@ bool _isLandmark(String name) => _landmarkNames.contains(name);
 
 /// Finds the widget under [globalPosition] by hit-testing the render tree
 /// and walking only the elements on the hit path. Runs once per tap.
-HeatmapTarget describeTarget(Offset globalPosition, {bool maskText = false}) {
+HeatmapTarget describeTarget(Offset globalPosition, {bool maskText = true}) {
   try {
     final binding = WidgetsBinding.instance;
     final result = HitTestResult();

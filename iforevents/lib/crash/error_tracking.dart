@@ -11,6 +11,7 @@ import 'package:iforevents/crash/isolate_errors_stub.dart'
     if (dart.library.io) 'package:iforevents/crash/isolate_errors_io.dart';
 import 'package:iforevents/crash/stack_trace_parser.dart';
 import 'package:iforevents/integration/iforevents.dart';
+import 'package:iforevents/models/errors.dart';
 import 'package:iforevents/iforevents.dart' show Iforevents;
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:uuid/uuid.dart';
@@ -70,7 +71,28 @@ class ErrorTrackingConfig {
     this.ignoreErrors = const [],
     this.beforeSend,
     this.enableLogging = false,
+    this.enabled = true,
+    this.ignoreSdkErrors = true,
+    this.scrubber,
   });
+
+  /// Whether sending starts on [IforeventsErrors.init]. With false the
+  /// handlers are installed but nothing leaves the device (no session, no
+  /// queued errors, no pending native crashes, no new errors) until
+  /// [IforeventsErrors.setEnabled] is called with true, for example once
+  /// the user has given consent.
+  final bool enabled;
+
+  /// Drop the SDK's own delivery failures ([IForeventsAPIException] and
+  /// errors of its own requests) instead of reporting them as issues of
+  /// the app; they are kept as a warning breadcrumb.
+  final bool ignoreSdkErrors;
+
+  /// Rewrites every text of an event before [beforeSend]: the message, the
+  /// exception values, breadcrumb messages and data, and extra. Use it to
+  /// mask emails, document numbers or tokens:
+  /// `scrubber: (text) => text.replaceAll(RegExp(r'\d{6,}'), '[number]')`.
+  final String Function(String text)? scrubber;
 
   /// Public project write key (the same one analytics uses).
   final String projectKey;
@@ -159,7 +181,12 @@ class IforeventsErrors {
   DateTime? _lastSignatureAt;
   final Expando<bool> _seen = Expando('iforevents_seen');
   final Set<Future<void>> _pending = {};
-  bool _enabled = true;
+  late bool _enabled = config.enabled;
+  bool _sessionSent = false;
+  bool _sessionStarting = false;
+  bool _sendingQueued = false;
+  bool _sendingNative = false;
+  bool _nativeInstalled = false;
 
   /// The release events carry.
   String get release => _release;
@@ -210,11 +237,20 @@ class IforeventsErrors {
     _release = config.release ?? await _defaultRelease();
     _contexts.addAll(await _deviceContexts());
     if (installHandlers) _installHandlers();
-    unawaited(_startSession());
-    unawaited(_sendQueued());
     if (config.captureNativeCrashes && !kIsWeb) {
-      unawaited(_installNative());
+      // Native handlers only write crashes to disk; sending them waits
+      // for _resume, like everything else.
+      unawaited(_installNative().then((_) => _enabled ? _sendNative() : null));
     }
+    if (_enabled) _resume(withNative: false);
+  }
+
+  /// Starts what was waiting for sending to be enabled: the session (once
+  /// per launch), the offline queue and the pending native crashes.
+  void _resume({bool withNative = true}) {
+    if (!_sessionSent) unawaited(_startSession());
+    unawaited(_sendQueued());
+    if (withNative && _nativeInstalled) unawaited(_sendNative());
   }
 
   // --- scope ------------------------------------------------------------------
@@ -250,8 +286,15 @@ class IforeventsErrors {
     _updateNative();
   }
 
-  /// Stops (false) or resumes capturing, for example until consent.
-  void setEnabled(bool enabled) => _enabled = enabled;
+  /// Stops (false) or resumes capturing and sending, for example until
+  /// consent. While disabled nothing is captured or sent; queued errors and
+  /// native crashes stay on the device. Enabling starts the session if it
+  /// was not sent yet and sends what is pending.
+  void setEnabled(bool enabled) {
+    final was = _enabled;
+    _enabled = enabled;
+    if (enabled && !was) _resume();
+  }
 
   bool get isEnabled => _enabled;
 
@@ -270,29 +313,46 @@ class IforeventsErrors {
     List<String>? fingerprint,
   }) async {
     if (!_enabled) return null;
-    if (_isTrackable(error)) {
-      if (_seen[error] == true) return null;
-      _seen[error] = true;
+    // Called from error handlers nobody awaits: this must never throw.
+    try {
+      if (config.ignoreSdkErrors && _isSdkError(error)) {
+        addBreadcrumb(
+          Breadcrumb(
+            type: 'error',
+            category: 'iforevents',
+            level: ErrorLevel.warning,
+            message: 'iforevents delivery failed: ${_describe(error)}',
+          ),
+        );
+        return null;
+      }
+      if (_isTrackable(error)) {
+        if (_seen[error] == true) return null;
+        _seen[error] = true;
+      }
+      final trace = parseStackTrace(
+        stackTrace ?? (error is Error ? error.stackTrace : null),
+      );
+      final event = _baseEvent(
+        level,
+        tags: tags,
+        extra: extra,
+        fingerprint: fingerprint,
+      );
+      event['exception'] = [
+        {
+          'type': error.runtimeType.toString(),
+          'value': _describe(error),
+          'mechanism': {'type': mechanism, 'handled': handled},
+          if (trace.frames.isNotEmpty) 'stacktrace': {'frames': trace.frames},
+        },
+      ];
+      if (trace.debugMeta != null) event['debug_meta'] = trace.debugMeta;
+      return await _send(event, error);
+    } catch (e) {
+      _log('captureException failed: $e');
+      return null;
     }
-    final trace = parseStackTrace(
-      stackTrace ?? (error is Error ? error.stackTrace : null),
-    );
-    final event = _baseEvent(
-      level,
-      tags: tags,
-      extra: extra,
-      fingerprint: fingerprint,
-    );
-    event['exception'] = [
-      {
-        'type': error.runtimeType.toString(),
-        'value': _describe(error),
-        'mechanism': {'type': mechanism, 'handled': handled},
-        if (trace.frames.isNotEmpty) 'stacktrace': {'frames': trace.frames},
-      },
-    ];
-    if (trace.debugMeta != null) event['debug_meta'] = trace.debugMeta;
-    return _send(event, error);
   }
 
   /// Sends a message without an exception, `info` by default.
@@ -303,9 +363,14 @@ class IforeventsErrors {
     Map<String, dynamic>? extra,
   }) async {
     if (!_enabled || message.isEmpty) return null;
-    final event = _baseEvent(level, tags: tags, extra: extra);
-    event['message'] = message;
-    return _send(event, message);
+    try {
+      final event = _baseEvent(level, tags: tags, extra: extra);
+      event['message'] = message;
+      return await _send(event, message);
+    } catch (e) {
+      _log('captureMessage failed: $e');
+      return null;
+    }
   }
 
   /// Waits for the events being sent, at most [timeout].
@@ -409,8 +474,23 @@ class IforeventsErrors {
   Future<void> _installNative() async {
     try {
       await _channel.invokeMethod<void>('install', _nativeMeta());
+      _nativeInstalled = true;
+    } on MissingPluginException {
+      // Desktop, tests, or the app was not rebuilt after adding the plugin.
+    } catch (error) {
+      _log('native crash reporting failed: $error');
+    }
+  }
+
+  /// Sends the crashes the native side wrote on earlier launches. Stops
+  /// when sending is disabled; what is left waits on the device.
+  Future<void> _sendNative() async {
+    if (_sendingNative || !_enabled) return;
+    _sendingNative = true;
+    try {
       final pending = await _channel.invokeListMethod<dynamic>('pending');
       for (final item in pending ?? const []) {
+        if (!_enabled) break;
         if (item is! Map) continue;
         final id = item['id']?.toString();
         final json = item['json']?.toString();
@@ -431,7 +511,9 @@ class IforeventsErrors {
     } on MissingPluginException {
       // Desktop, tests, or the app was not rebuilt after adding the plugin.
     } catch (error) {
-      _log('native crash reporting failed: $error');
+      _log('sending native crashes failed: $error');
+    } finally {
+      _sendingNative = false;
     }
   }
 
@@ -467,6 +549,7 @@ class IforeventsErrors {
         contexts.putIfAbsent(entry.key, () => entry.value);
       }
       event['contexts'] = contexts;
+      _scrub(event);
       return event;
     } catch (_) {
       return null;
@@ -529,6 +612,7 @@ class IforeventsErrors {
       _log('error budget for this minute spent; dropped $title');
       return null;
     }
+    _scrub(event);
     Map<String, dynamic>? finalEvent = event;
     if (config.beforeSend != null) {
       try {
@@ -554,33 +638,46 @@ class IforeventsErrors {
   }
 
   Future<void> _startSession() async {
-    // Wait (briefly) for the analytics user id, so the session is counted
-    // for the same user as the events.
-    for (
-      var i = 0;
-      i < 10 && IForeventsAPIIntegration.instance?.userId == null;
-      i++
-    ) {
-      if (IForeventsAPIIntegration.instance == null) break;
-      await Future<void>.delayed(const Duration(milliseconds: 300));
+    if (_sessionStarting || _sessionSent) return;
+    _sessionStarting = true;
+    try {
+      // Wait (briefly) for the analytics user id, so the session is counted
+      // for the same user as the events.
+      for (
+        var i = 0;
+        i < 10 && IForeventsAPIIntegration.instance?.userId == null;
+        i++
+      ) {
+        if (IForeventsAPIIntegration.instance == null) break;
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+      }
+      // Disabled meanwhile: the session goes when sending is enabled again.
+      if (!_enabled) return;
+      _sessionSent = true;
+      await _post('/v1/events/error/session', {
+        'session_id': sessionId,
+        'release': _release,
+        'environment': config.environment,
+        'platform': kIsWeb ? 'javascript' : 'dart',
+      }, null);
+      _updateNative();
+    } catch (error) {
+      _log('session failed: $error');
+    } finally {
+      _sessionStarting = false;
     }
-    if (!_enabled) return;
-    await _post('/v1/events/error/session', {
-      'session_id': sessionId,
-      'release': _release,
-      'environment': config.environment,
-      'platform': kIsWeb ? 'javascript' : 'dart',
-    }, null);
-    _updateNative();
   }
 
   /// POSTs JSON. True when accepted, false when refused for good (4xx), null
-  /// when it may work later (network, 5xx, rate limit).
+  /// when it may work later (network, 5xx, rate limit, sending disabled).
   Future<bool?> _post(
     String path,
     Map<String, dynamic> body,
     String? userId,
   ) async {
+    // The one gate every request goes through: nothing leaves the device
+    // while sending is disabled.
+    if (!_enabled) return null;
     final id = userId ?? IForeventsAPIIntegration.instance?.userId;
     try {
       final res = await _dio.post<dynamic>(
@@ -592,6 +689,7 @@ class IforeventsErrors {
             'X-Project-Key': config.projectKey,
             'X-User-Id': ?id,
           },
+          extra: {iforeventsInternalRequestKey: true},
         ),
       );
       final status = res.statusCode ?? 0;
@@ -643,9 +741,11 @@ class IforeventsErrors {
   }
 
   /// Sends what failed to send before (offline, server down).
+  /// Stops when sending is disabled; the rest stays queued.
   Future<void> _sendQueued() async {
     final storage = _storage;
-    if (storage == null) return;
+    if (storage == null || _sendingQueued || !_enabled) return;
+    _sendingQueued = true;
     try {
       final queue = List<String>.from(
         storage.read<List<dynamic>>(_queueKey) ?? const [],
@@ -653,7 +753,12 @@ class IforeventsErrors {
       if (queue.isEmpty) return;
       await storage.remove(_queueKey);
       for (final raw in queue) {
-        final event = Map<String, dynamic>.from(jsonDecode(raw) as Map);
+        Map<String, dynamic> event;
+        try {
+          event = Map<String, dynamic>.from(jsonDecode(raw) as Map);
+        } catch (_) {
+          continue; // unreadable: dropped
+        }
         final ok = await _post(
           '/v1/events/error',
           event,
@@ -663,7 +768,56 @@ class IforeventsErrors {
       }
     } catch (error) {
       _log('queued errors failed: $error');
+    } finally {
+      _sendingQueued = false;
     }
+  }
+
+  /// Applies [ErrorTrackingConfig.scrubber] to the texts of [event].
+  void _scrub(Map<String, dynamic> event) {
+    final scrub = config.scrubber;
+    if (scrub == null) return;
+    Object? deep(Object? value) {
+      if (value is String) return scrub(value);
+      if (value is Map) {
+        return value.map((k, v) => MapEntry(k.toString(), deep(v)));
+      }
+      if (value is List) return value.map(deep).toList();
+      return value;
+    }
+
+    if (event['message'] is String) {
+      event['message'] = scrub(event['message'] as String);
+    }
+    final exceptions = event['exception'];
+    if (exceptions is List) {
+      event['exception'] = [
+        for (final ex in exceptions)
+          if (ex is Map)
+            {
+              ...Map<String, dynamic>.from(ex),
+              if (ex['value'] is String) 'value': scrub(ex['value'] as String),
+            }
+          else
+            ex,
+      ];
+    }
+    final breadcrumbs = event['breadcrumbs'];
+    if (breadcrumbs is List) {
+      event['breadcrumbs'] = [
+        for (final b in breadcrumbs)
+          if (b is Map)
+            {
+              ...Map<String, dynamic>.from(b),
+              if (b['message'] is String)
+                'message': scrub(b['message'] as String),
+              if (b['data'] is Map) 'data': deep(b['data']),
+            }
+          else
+            b,
+      ];
+    }
+    if (event['extra'] is Map) event['extra'] = deep(event['extra']);
   }
 
   static Future<String> _defaultRelease() async {
@@ -734,6 +888,13 @@ class IforeventsErrors {
     if (config.enableLogging) developer.log(message, name: 'IforeventsErrors');
   }
 }
+
+/// A failure of the SDK's own delivery: reporting it would file every
+/// outage of the network or the api as an issue of the app.
+bool _isSdkError(Object error) =>
+    error is IForeventsAPIException ||
+    (error is DioException &&
+        error.requestOptions.extra[iforeventsInternalRequestKey] == true);
 
 bool _isTrackable(Object error) =>
     error is! String && error is! num && error is! bool && error is! Enum;

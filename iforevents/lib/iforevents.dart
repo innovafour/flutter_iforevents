@@ -579,7 +579,16 @@ class Iforevents {
   }
 
   /// Processes pending events for retry
+  /// Runs from a timer callback that nobody awaits, so nothing may escape.
   static Future<void> _processRetryEvents(List<PendingEvent> events) async {
+    try {
+      await _retryPendingEvents(events);
+    } catch (e) {
+      log('Error retrying pending events: $e');
+    }
+  }
+
+  static Future<void> _retryPendingEvents(List<PendingEvent> events) async {
     if (!_isInitialized) return;
 
     log('Processing ${events.length} events for retry');
