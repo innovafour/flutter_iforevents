@@ -11,7 +11,7 @@ import 'package:uuid/uuid.dart';
 
 /// Name and version the SDK reports as `context.library`.
 const String iforeventsLibraryName = 'iforevents';
-const String iforeventsLibraryVersion = '0.2.0';
+const String iforeventsLibraryVersion = '0.2.1';
 
 /// IForevents API Integration for Flutter
 ///

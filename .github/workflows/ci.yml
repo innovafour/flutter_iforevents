@@ -60,7 +60,10 @@ jobs:
       - name: Fail if an integration pins a stale core
         run: |
           core=$(grep -m1 '^version:' iforevents/pubspec.yaml | cut -d' ' -f2)
-          want="^${core%%+*}"
+          # A patch release of the core stays inside the integrations'
+          # caret range, so they pin `^<major>.<minor>.0`.
+          version="${core%%+*}"
+          want="^${version%.*}.0"
           fail=0
           for pkg in iforevents_algolia iforevents_amplitude iforevents_clevertap \
                      iforevents_firebase iforevents_meta iforevents_mixpanel \
