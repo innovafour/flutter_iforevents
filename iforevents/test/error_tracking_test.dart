@@ -386,4 +386,217 @@ void main() {
     expect(crumbs.toString(), isNot(contains('secret')));
     expect(errors().single['level'], 'warning');
   });
+
+  group('0.2.2', () {
+    List<_Hit> posts() =>
+        hits.where((h) => h.path.startsWith('/v1/events/error')).toList();
+
+    test(
+      'with enabled: false nothing is sent until setEnabled(true), then the session and what was pending go',
+      () async {
+        // An error kept from an earlier launch and a native crash on disk.
+        await GetStorage().write('iforevents_error_queue', [
+          jsonEncode({
+            'event_id': 'queued-1',
+            'level': 'error',
+            'message': 'from the last launch',
+          }),
+        ]);
+        pending = [
+          {
+            'id': 'crash-1',
+            'json': jsonEncode({
+              'level': 'fatal',
+              'exception': [
+                {'type': 'java.lang.IllegalStateException', 'value': 'boom'},
+              ],
+            }),
+          },
+        ];
+        final tracker = await IforeventsErrors.init(
+          ErrorTrackingConfig(
+            projectKey: 'pk_test',
+            baseUrl: baseUrl,
+            enabled: false,
+          ),
+          installHandlers: false,
+        );
+        expect(tracker.isEnabled, isFalse);
+        expect(await tracker.captureException(Exception('no consent')), isNull);
+        await settle();
+        // 0.2.1 sent the session, the queue and the native crash right here.
+        expect(posts(), isEmpty);
+        // The native handler is installed (crashes are written to disk)...
+        expect(nativeCalls.map((c) => c.method), contains('install'));
+        // ...but nothing is read back to be sent.
+        expect(nativeCalls.map((c) => c.method), isNot(contains('pending')));
+
+        tracker.setEnabled(true);
+        await settle();
+        expect(
+          hits.where((h) => h.path == '/v1/events/error/session'),
+          hasLength(1),
+        );
+        final sent = errors();
+        expect(sent.map((e) => e['event_id'] ?? e['exception']), hasLength(2));
+        expect(
+          sent.map((e) => e['message']).whereType<String>(),
+          contains('from the last launch'),
+        );
+        expect(
+          sent.any((e) => (e['exception']?[0]?['value'] as String?) == 'boom'),
+          isTrue,
+        );
+        expect(nativeCalls.where((c) => c.method == 'delete'), hasLength(1));
+        expect(
+          GetStorage().read<List<dynamic>>('iforevents_error_queue'),
+          isNull,
+        );
+        // The error captured before consent was never kept.
+        expect(
+          sent.map((e) => e['exception']?[0]?['value']),
+          isNot(contains('no consent')),
+        );
+
+        // Toggling again does not open a second session.
+        tracker.setEnabled(false);
+        tracker.setEnabled(true);
+        await settle();
+        expect(
+          hits.where((h) => h.path == '/v1/events/error/session'),
+          hasLength(1),
+        );
+      },
+    );
+
+    test(
+      'setEnabled(false) keeps queued errors on the device instead of sending them',
+      () async {
+        final tracker = await start();
+        await settle();
+        tracker.setEnabled(false);
+        await GetStorage().write('iforevents_error_queue', [
+          jsonEncode({'event_id': 'q', 'level': 'error', 'message': 'later'}),
+        ]);
+        hits.clear();
+        tracker.setEnabled(false);
+        await settle();
+        expect(posts(), isEmpty);
+        expect(
+          GetStorage().read<List<dynamic>>('iforevents_error_queue'),
+          hasLength(1),
+        );
+        tracker.setEnabled(true);
+        await settle();
+        expect(errors().single['message'], 'later');
+      },
+    );
+
+    test('never reports its own delivery failures', () async {
+      final tracker = await start();
+      await settle();
+      hits.clear();
+      expect(
+        await tracker.captureException(
+          const IForeventsAPIException('Bad Gateway', statusCode: 502),
+        ),
+        isNull,
+      );
+      expect(
+        await tracker.captureException(
+          DioException.connectionError(
+            requestOptions: RequestOptions(
+              path: '/events/batch',
+              extra: {iforeventsInternalRequestKey: true},
+            ),
+            reason: 'Failed host lookup',
+          ),
+        ),
+        isNull,
+      );
+      await settle();
+      expect(posts(), isEmpty);
+
+      // It stays as a warning breadcrumb on the next real error.
+      await tracker.captureException(StateError('real bug'));
+      await settle();
+      final crumbs = (errors().single['breadcrumbs'] as List).cast<Map>();
+      expect(crumbs.first['level'], 'warning');
+      expect(crumbs.first['message'], contains('Bad Gateway'));
+      // An app's own Dio failure is still reported.
+      hits.clear();
+      await tracker.captureException(
+        DioException.connectionError(
+          requestOptions: RequestOptions(path: '/api/cart'),
+          reason: 'Failed host lookup',
+        ),
+      );
+      await settle();
+      expect(errors(), hasLength(1));
+    });
+
+    test(
+      'scrubber rewrites message, exception, breadcrumbs and extra',
+      () async {
+        String mask(String t) => t.replaceAll(RegExp(r'\d{6,}'), '[doc]');
+        final tracker = await start(
+          ErrorTrackingConfig(
+            projectKey: 'pk_test',
+            baseUrl: baseUrl,
+            scrubber: mask,
+            beforeSend: (event, _) {
+              // beforeSend already sees the scrubbed event.
+              expect(event.toString(), isNot(contains('1032456789')));
+              return event;
+            },
+          ),
+        );
+        tracker.addBreadcrumb(
+          Breadcrumb(
+            message: 'opened 1032456789',
+            data: {
+              'doc': '1032456789',
+              'nested': {'v': 'cc 1032456789'},
+            },
+          ),
+        );
+        tracker.setExtra('cedula', '1032456789');
+        await tracker.captureException(StateError('no user 1032456789'));
+        await tracker.captureMessage('lookup 1032456789 failed');
+        await settle();
+        final sent = errors();
+        expect(sent, hasLength(2));
+        expect(jsonEncode(sent), isNot(contains('1032456789')));
+        expect(sent[0]['exception'][0]['value'], 'Bad state: no user [doc]');
+        expect(sent[0]['extra'], {'cedula': '[doc]'});
+        expect(sent[0]['breadcrumbs'][0]['data'], {
+          'doc': '[doc]',
+          'nested': {'v': 'cc [doc]'},
+        });
+        expect(sent[1]['message'], 'lookup [doc] failed');
+      },
+    );
+
+    test('Dio breadcrumbs replace ids in the path', () async {
+      final tracker = await start();
+      final dio = Dio(
+        BaseOptions(baseUrl: baseUrl, validateStatus: (_) => true),
+      )..interceptors.add(IforeventsDioBreadcrumbs());
+      await dio.get<dynamic>(
+        '/api/users/1032456789/docs/3f2b8c1e-9a4d-4c6b-8e2f-0a1b2c3d4e5f',
+      );
+      await dio.get<dynamic>('/api/orders/65a1f0c2e4b0a1b2c3d4e5f6/items');
+      final custom = Dio(
+        BaseOptions(baseUrl: baseUrl, validateStatus: (_) => true),
+      )..interceptors.add(IforeventsDioBreadcrumbs(sanitizePath: (p) => p));
+      await custom.get<dynamic>('/api/users/42');
+      await tracker.captureMessage('after');
+      await settle();
+      final crumbs = (errors().single['breadcrumbs'] as List).cast<Map>();
+      expect(crumbs[0]['data']['url'], '$baseUrl/api/users/:id/docs/:id');
+      expect(crumbs[0]['message'], 'GET $baseUrl/api/users/:id/docs/:id [202]');
+      expect(crumbs[1]['data']['url'], '$baseUrl/api/orders/:id/items');
+      expect(crumbs[2]['data']['url'], '$baseUrl/api/users/42');
+    });
+  });
 }

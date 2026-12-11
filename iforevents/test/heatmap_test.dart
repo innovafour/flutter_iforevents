@@ -9,9 +9,10 @@ void main() {
 
   setUp(() => sent = []);
 
-  Widget app() => MaterialApp(
+  Widget app({bool maskText = true}) => MaterialApp(
     home: IforeventsHeatmap(
       send: capture,
+      maskText: maskText,
       flushInterval: const Duration(hours: 1),
       child: Scaffold(
         body: ListView(
@@ -30,11 +31,29 @@ void main() {
     ),
   );
 
+  testWidgets('does not send the text of the tapped widget by default', (
+    tester,
+  ) async {
+    // 0.2.1 sent up to 80 characters of the tapped widget's text, which can
+    // be a name or a document number.
+    IforeventsHeatmap.currentScreen = 'ProfileScreen';
+    await tester.pumpWidget(app());
+    await tester.tap(find.byKey(const ValueKey('buy')));
+    await tester.pump(const Duration(seconds: 1));
+
+    await IforeventsHeatmap.flush();
+    final items = (sent.single['items'] as List).cast<Map<String, dynamic>>();
+    final click = items.firstWhere((i) => i['k'] == 'click');
+    expect(click['tag'], 'ElevatedButton');
+    expect(click.containsKey('txt'), isFalse);
+    expect(items.any((i) => i.containsKey('txt')), isFalse);
+  });
+
   testWidgets('records taps with the widget tapped, dead and rage taps', (
     tester,
   ) async {
     IforeventsHeatmap.currentScreen = 'CheckoutScreen';
-    await tester.pumpWidget(app());
+    await tester.pumpWidget(app(maskText: false));
     await tester.tap(find.byKey(const ValueKey('buy')));
     await tester.pump(const Duration(milliseconds: 100));
     for (var i = 0; i < 3; i++) {

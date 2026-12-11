@@ -3,15 +3,20 @@ import 'dart:developer' as developer;
 import 'dart:ui' as ui;
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:get_storage/get_storage.dart';
 import 'package:iforevents/iforevents.dart';
 import 'package:iforevents/models/iforevents_api_config.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:uuid/uuid.dart';
 
+/// Request option flag set on every request the SDK itself sends (see
+/// [IforeventsErrors], which never reports those failures as app issues).
+const String iforeventsInternalRequestKey = 'iforevents_internal';
+
 /// Name and version the SDK reports as `context.library`.
 const String iforeventsLibraryName = 'iforevents';
-const String iforeventsLibraryVersion = '0.2.1';
+const String iforeventsLibraryVersion = '0.2.2';
 
 /// IForevents API Integration for Flutter
 ///
@@ -39,14 +44,18 @@ class IForeventsAPIIntegration extends Integration {
   static IForeventsAPIIntegration? _instance;
 
   // Private constructor
-  IForeventsAPIIntegration._internal({required this.config}) : _dio = Dio() {
+  IForeventsAPIIntegration._internal({required this.config, Dio? dio})
+    : _dio = dio ?? Dio() {
     _setupDio();
     _initializeQueue();
   }
 
   // Factory constructor that returns the singleton instance
-  factory IForeventsAPIIntegration({required IForeventsAPIConfig config}) {
-    _instance ??= IForeventsAPIIntegration._internal(config: config);
+  factory IForeventsAPIIntegration({
+    required IForeventsAPIConfig config,
+    @visibleForTesting Dio? dio,
+  }) {
+    _instance ??= IForeventsAPIIntegration._internal(config: config, dio: dio);
     return _instance!;
   }
 
@@ -115,8 +124,13 @@ class IForeventsAPIIntegration extends Integration {
             'Content-Type': 'application/json',
             'X-Project-Key': config.projectKey,
           });
+          // Marks the SDK's own requests, so error tracking never files a
+          // failure of its own delivery as an issue of the app.
+          options.extra[iforeventsInternalRequestKey] = true;
 
-          if (_userId != null) {
+          // A batch queued before reset carries the id of the user who
+          // produced it; everything else goes as the current user.
+          if (_userId != null && !options.headers.containsKey('X-User-Id')) {
             options.headers['X-User-Id'] = _userId;
           }
 
@@ -169,9 +183,40 @@ class IForeventsAPIIntegration extends Integration {
     if (config.batchSize > 1) {
       _batchTimer = Timer.periodic(
         Duration(milliseconds: config.batchIntervalMs),
-        (_) => _processBatchIfNeeded(),
+        (_) => unawaited(_sendFromTimer()),
       );
     }
+  }
+
+  /// Whether a timer-driven send is in flight (a slow send with retries
+  /// can outlast the interval).
+  bool _timerSending = false;
+
+  /// What the batch timer runs: sends what is queued, up to one batch.
+  /// Nobody awaits a timer, so this never throws: a failed batch is logged
+  /// and stays queued (see [_sendBatchEvents]) whatever
+  /// [IForeventsAPIConfig.throwOnError] says. Before 0.2.2 the error
+  /// escaped to `PlatformDispatcher.onError` and crash reporters filed
+  /// every 502 or lost connection as a fatal crash.
+  Future<void> _sendFromTimer() async {
+    if (_timerSending || _eventQueue.isEmpty) return;
+    _timerSending = true;
+    try {
+      await _sendBatchEvents(_take(config.batchSize));
+    } catch (e) {
+      // Already logged and re-queued by _sendBatchEvents.
+    } finally {
+      _timerSending = false;
+    }
+  }
+
+  /// Removes and returns up to [count] events from the front of the queue.
+  /// Taken before sending, so events tracked during the send stay queued.
+  List<IForeventsQueuedEvent> _take(int count) {
+    final n = count < _eventQueue.length ? count : _eventQueue.length;
+    final batch = _eventQueue.sublist(0, n);
+    _eventQueue.removeRange(0, n);
+    return batch;
   }
 
   @override
@@ -351,10 +396,21 @@ class IForeventsAPIIntegration extends Integration {
     try {
       super.reset();
 
-      // Send any remaining queued events before resetting
+      // What is queued belongs to the user who is leaving: it keeps their
+      // ids if it has to wait for a later send.
+      for (var i = 0; i < _eventQueue.length; i++) {
+        _eventQueue[i] = _eventQueue[i].withOwner(_userId, _anonId);
+      }
+
+      // Send any remaining queued events before resetting. A failure keeps
+      // them queued and must not stop the reset: the next user's events
+      // would otherwise go out under this user's id.
       if (_eventQueue.isNotEmpty) {
-        await _sendBatchEvents(List.from(_eventQueue));
-        _eventQueue.clear();
+        try {
+          await _sendBatchEvents(_take(_eventQueue.length));
+        } catch (e) {
+          // Logged and re-queued by _sendBatchEvents.
+        }
       }
 
       // Forget the person; the next events belong to a fresh anonymous id.
@@ -374,11 +430,14 @@ class IForeventsAPIIntegration extends Integration {
     }
   }
 
-  /// Manually flush all queued events
+  /// Sends every queued event now. A failed send keeps the events queued;
+  /// the error is thrown only with [IForeventsAPIConfig.throwOnError].
   Future<void> flush() async {
-    if (_eventQueue.isNotEmpty) {
-      await _sendBatchEvents(List.from(_eventQueue));
-      _eventQueue.clear();
+    if (_eventQueue.isEmpty) return;
+    try {
+      await _sendBatchEvents(_take(_eventQueue.length));
+    } catch (e) {
+      if (config.throwOnError) rethrow;
     }
   }
 
@@ -576,12 +635,11 @@ class IForeventsAPIIntegration extends Integration {
     }
   }
 
+  /// Sends a full batch, when there is one. Called from [track], which
+  /// decides whether a failure reaches the caller.
   Future<void> _processBatchIfNeeded() async {
     if (_eventQueue.length >= config.batchSize) {
-      final batch = _eventQueue.take(config.batchSize).toList();
-      _eventQueue.removeRange(0, config.batchSize);
-
-      await _sendBatchEvents(batch);
+      await _sendBatchEvents(_take(config.batchSize));
     }
   }
 
@@ -721,15 +779,58 @@ class IForeventsAPIIntegration extends Integration {
     }
   }
 
+  /// Sends [events] in one request per owner (see
+  /// [IForeventsQueuedEvent.userId]). On failure the unsent events go back
+  /// to the front of the queue (unless the failure is permanent) and the
+  /// typed error is thrown: callers the app awaits decide with
+  /// [IForeventsAPIConfig.throwOnError]; the timer swallows it.
   Future<void> _sendBatchEvents(List<IForeventsQueuedEvent> events) async {
     if (events.isEmpty) return;
 
+    // Consecutive runs of the same owner keep the original order.
+    final runs = <List<IForeventsQueuedEvent>>[];
+    for (final event in events) {
+      if (runs.isNotEmpty &&
+          runs.last.first.userId == event.userId &&
+          runs.last.first.anonymousId == event.anonymousId) {
+        runs.last.add(event);
+      } else {
+        runs.add([event]);
+      }
+    }
+    for (var i = 0; i < runs.length; i++) {
+      try {
+        await _sendBatchRun(runs[i]);
+      } on IForeventsAPIException catch (error) {
+        // Transient failures go back to the front of the queue, in order;
+        // an exhausted quota or a refused key would fail the same way
+        // forever, so that run is dropped.
+        if (config.requeueFailedEvents) {
+          _eventQueue.insertAll(0, [
+            if (!_isPermanent(error)) ...runs[i],
+            ...runs.skip(i + 1).expand((r) => r),
+          ]);
+        }
+        rethrow;
+      }
+    }
+  }
+
+  Future<void> _sendBatchRun(List<IForeventsQueuedEvent> events) async {
+    final owner = events.first;
     try {
       final body = events.map((e) => e.toJson()).toList();
+      final envelope = await _envelope();
+      if (owner.anonymousId != null) {
+        envelope['anonymous_id'] = owner.anonymousId;
+      }
 
       await _dio.post(
         '/events/batch',
-        data: {'events': body, ...await _envelope()},
+        data: {'events': body, ...envelope},
+        options: owner.userId == null
+            ? null
+            : Options(headers: {'X-User-Id': owner.userId}),
       );
       _noteOutcome(null);
 
@@ -751,13 +852,6 @@ class IForeventsAPIIntegration extends Integration {
         );
       }
 
-      // Transient failures go back to the front of the queue; an exhausted
-      // quota or a refused key would fail the same way forever, so those
-      // events are dropped.
-      if (config.requeueFailedEvents && !_isPermanent(error)) {
-        _eventQueue.insertAll(0, events);
-      }
-
       throw error;
     }
   }
@@ -776,6 +870,8 @@ class IForeventsQueuedEvent {
     required this.properties,
     required this.createdAt,
     this.messageId,
+    this.userId,
+    this.anonymousId,
   });
 
   final String name;
@@ -785,6 +881,29 @@ class IForeventsQueuedEvent {
 
   /// Unique per call; destinations deduplicate retried deliveries on it.
   final String? messageId;
+
+  /// The user the event belongs to when it is not the current one: set on
+  /// reset for events still queued, so they are not sent under the next
+  /// user's id. Null means the current user. Not part of the payload.
+  final String? userId;
+
+  /// The anonymous id that goes with [userId].
+  final String? anonymousId;
+
+  /// This event, owned by [userId] and [anonymousId] unless it already has
+  /// an owner.
+  IForeventsQueuedEvent withOwner(String? userId, String? anonymousId) {
+    if (this.userId != null || userId == null) return this;
+    return IForeventsQueuedEvent(
+      name: name,
+      type: type,
+      properties: properties,
+      createdAt: createdAt,
+      messageId: messageId,
+      userId: userId,
+      anonymousId: anonymousId,
+    );
+  }
 
   Map<String, dynamic> toJson() {
     return {

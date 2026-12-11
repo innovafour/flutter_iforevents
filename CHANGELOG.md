@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-10
+
+### Fixed
+
+- Core: batch send failures (502, timeouts, failed host lookups) no longer
+  escape from the batch timer as uncaught errors that crash reporters filed
+  as fatal crashes. `flush()` and `reset()` no longer lose events or stop
+  half way when the network fails.
+- Core: error tracking no longer reports the SDK's own delivery failures.
+
+### Added
+
+- Core: `ErrorTrackingConfig.enabled` to start error tracking without
+  sending anything until consent, `ErrorTrackingConfig.scrubber`, and
+  `IforeventsDioBreadcrumbs(sanitizePath:)` (ids in paths become `:id` by
+  default).
+
+### Changed
+
+- Core (breaking): `IforeventsHeatmap.maskText` defaults to true; the
+  tapped widget's text is no longer sent unless you pass `maskText: false`.
+
 ## [0.2.1] - 2026-12-10
 
 ### Added

@@ -1,3 +1,55 @@
+## 0.2.2
+
+### Breaking
+
+* **`IforeventsHeatmap.maskText` is true by default.** 0.2.1 sent up to 80
+  characters of the tapped widget's text, which can be a name or a
+  document number shown on screen. Taps are still described by the widget
+  type and its key. Pass `maskText: false` to send the text again.
+
+### Fixed
+
+* **Failed batches no longer crash the app.** A batch sent by the batch
+  timer that failed (a 502, a timeout, "Failed host lookup") was thrown
+  from an unawaited timer callback, so it reached
+  `PlatformDispatcher.onError` and crash reporters (Crashlytics, Sentry)
+  filed it as a fatal crash. Timer sends now never throw: the error is
+  logged and the events stay queued. `throwOnError: true` still throws, but
+  only from calls the app awaits (`track`, `identify`, `pageView`,
+  `flush`).
+* **The batch timer sends what is queued.** It only sent when a full batch
+  was waiting, so the documented "20 events or 10 seconds" was only "20
+  events"; now every `batchIntervalMs` it sends up to `batchSize` events.
+* **`flush()` keeps events tracked during the send.** It cleared the
+  whole queue after sending a copy, dropping events added meanwhile, and
+  threw on failure even with `throwOnError: false`.
+* **`reset()` completes when the last flush fails.** A network error
+  stopped the reset, so the next user's events went out under the
+  previous user's id. Events still queued at reset keep the previous
+  user's `X-User-Id` and `anonymous_id` when they are sent later.
+* **Error tracking does not report the SDK's own failures.**
+  `IForeventsAPIException` and errors of the SDK's own requests are
+  dropped (kept as a warning breadcrumb) instead of becoming issues.
+  `ErrorTrackingConfig.ignoreSdkErrors` (default true) turns this off.
+* Retrying stored pending events from the background timer can no longer
+  leak an error either.
+
+### Added
+
+* **`ErrorTrackingConfig.enabled`** (default true). With false the handlers
+  are installed but nothing is sent (no session, no queued errors, no
+  native crashes from earlier launches) until `setEnabled(true)`, which
+  then starts the session and sends what is pending. `setEnabled(false)`
+  also stops sending the offline queue and native crashes. For consent
+  laws such as Colombia's Ley 1581.
+* **`IforeventsDioBreadcrumbs(sanitizePath: ...)`**. By default every path
+  segment that is a number, a UUID or a hex id of 24+ characters becomes
+  `:id`.
+* **`ErrorTrackingConfig.scrubber`**: rewrites the message, exception
+  values, breadcrumbs and extra of every event before `beforeSend`.
+
+No change to the api contracts (`/v1/events/*`).
+
 ## 0.2.1
 
 ### Added

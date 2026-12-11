@@ -39,7 +39,8 @@ class IForeventsAPIConfig {
   /// device, the network and the api.
   final int batchSize;
 
-  /// How often the batch timer fires, in milliseconds (default 10000).
+  /// How often the batch timer sends what is queued (up to [batchSize]
+  /// events), in milliseconds (default 10000).
   final int batchIntervalMs;
 
   final int connectTimeoutMs;
@@ -52,7 +53,10 @@ class IForeventsAPIConfig {
 
   final bool enableLogging;
 
-  /// Throw instead of only logging when a request fails.
+  /// Throw instead of only logging when a request fails. Applies only to
+  /// calls the app awaits (`track`, `identify`, `pageView`, `flush`); a
+  /// send started by the batch timer never throws, it logs and keeps the
+  /// events queued.
   final bool throwOnError;
 
   /// Re-queue events that failed to send.
